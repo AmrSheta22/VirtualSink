@@ -1,0 +1,29 @@
+# KV transfer relocation to MOHESR, 9 November 2026
+
+User authorized moving both 8 November studies to MOHESR, highest priority first, direct monitoring until advancing execution, no recurring scheduler. The old monitor was deleted. All ten pending Bibalex campaign job groups 254407–254416 were confirmed unstarted and cancelled with `--state=PENDING` at 07:36:41 Cairo. Bootstrap 254406 and all prior scientific evidence remain preserved. No unrelated job was touched.
+
+New root: `/nfs/slurm/alex005/VirtualSink/experiments/kv-transfer-20261109-mohesr-v1`. The 35 catalogued scientific source files are copied from the frozen Bibalex release and checked byte for byte, rather than using mutable local WIP. Source assets, token streams, original Pythia initializer, six selected Pythia checkpoints and every historical qualification flag are retained. Absolute paths are relocated in a new manifest; original manifests remain archived. Model downloads, where faster than cross-cluster relay, use the exact original revisions and must match the original SHA256 before acceptance. Large checkpoints are not stored locally.
+
+The live cluster offers `main` on A100 MIG slices; the skill's older `gpu5` entry is not assumed available. This hardware change requires repeating all declared numerical gates with unchanged tolerances. The intended isolated environment retains Torch1.12.1+cu113, Transformers4.33.3/tokenizers0.13.3 and the separate official Qwen reference Transformers4.40.2/tokenizers0.19.1. Python3.10 replaces Python3.9. Existing environments are not modified. TF32 is disabled. New timing results describe the MOHESR backend only; K80 and A100 timings are not pooled.
+
+Preparation 14414 failed before package installation because system Python lacks ensurepip. Its script/logs and partial environment are preserved. Recovery 14415 uses a separate `environment-v2` created with virtualenv. This is an execution recovery, not a numerical-gate retry or scientific change.
+
+Runtime adapters are separately hashed. In every fresh subprocess, sitecustomize relocates `run_prefix_kv.ASSETS` to the generated local assets manifest. A fresh-process regression verifies inheritance, avoiding a loader-only patch that would fail when workers spawn cells. The underlying model/decoder modules remain unchanged. Paths, source and asset hashes are verified again in Slurm before model gates.
+
+Operational priority: preparation → Pythia numerical gate → all 240 quality cells → 18 matched timing cases → Pythia report; Qwen numerical gate waits for Pythia timing termination, then its 12 training candidates, 48 development cells, immutable development-only selection, 24 confirmation book workers and report. Frozen scientific endpoints, budgets, data splits and failure flags are those in `kv-transfer-experiments-20261108.md`. Priority is encoded using Slurm dependencies, not a new recurring monitor. Direct checks must observe actual gate/scoring progress, not merely job IDs or RUNNING state. Execution failures require preserved evidence and bounded repairs.
+
+Environment recovery 14415 completed its pinned imports successfully: Torch1.12.1+cu113 / Transformers4.33.3; reference Transformers4.40.2 / tokenizers0.19.1 also installed into an isolated target. The original failed 14414 evidence remains unchanged. Local path-only relocation regression confirms identical target/initialization specifications and historical checkpoint qualification flags.
+
+
+## Submitted-job quota recovery
+
+Bootstrap14417 passed 8 pinned tests, all relocated asset hashes, unchanged scientific source hashes, the fresh-subprocess loader-path regression, and isolated official-reference imports. Pythia GPU gate14418 started07:51Cairo on NVIDIA A100-SXM4-80GB MIG1g.20gb. Original pending qualityarray14419 was deliberately cancelled without execution when the next18-task array was rejected by QOSMaxSubmitJobPerUserLimit. Rejected submission stderr and jobs-before-qos.tsv are preserved.
+
+The same cases are grouped into fewer Slurm workers, each executing original cases sequentially in fresh Python processes, never combining model/cache state between cases. Quality14420:2workers handling12documents. Timing14421:1worker handling18freshcases. Pythiareport14422. Qwengate14423 after timing. Train14424:2workers handling12candidates. Dev14425:2workers handling12candidate workers/48cells. Select14426. Test14427:2workers handling24book workers. Report14428. Original-case indices are worker, worker+width, etc.; qos-grouping.json records mapping.
+
+Original per-case timeouts remain quality3h/timing1h/train10h/dev4h/test10h. Whole grouped phase limits are quality2x6h, timing1x4h, Qwentrain2x60h, dev2x12h, confirmation2x24h. These retain the prespecified total GPU budgets (Qwen194h including2h gate before short CPU-accounted reports; Pythiaquality+timing<=16h). Concurrency is reduced below the declared maxima, with no changes to targets, seeds, objectives, initialization, checkpoint endpoint, statistical units, tests, or selection. This is resource grouping, not dropping cases. Runtime source and numerical tolerances are unchanged.
+
+
+## Verified completion of Pythia priority1, evening9November
+
+All240quality and18timing cases completed14:12Cairo. Independentrawarray/source/asset/token/timingaudit is saved in artifacts/kv-transfer-20261109-mohesr-v1/PYTHIA-FINAL-RESULTS.md and associatedJSON. Learnedprefixes improve bookdomainall-regionPPL1.26%values/1.46%joint, worsen four scientificcontexts1.28%/1.21%; no clear reduction in same-target cache-policy penalty; servingcostcomparable, no memoryadvantage. Qwen gate passed14:14Cairo; two12candidatesqualified, third263/1024at22:02snapshot. No newexecutionfailure or scheduler. Research evidenceledger updated with model-specific identities and original flags preserved.

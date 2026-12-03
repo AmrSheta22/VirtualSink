@@ -1,0 +1,19 @@
+# QG-SWA confirmation campaign
+
+This campaign scales training and evaluation beyond the four-case development pilot. The base is Qwen2.5-0.5B at revision `060db6499f32faf8b98477b0a26969ef7d8b9987`. Use 4,096-token sequences, a 512-token sliding window, 64-token evicted blocks and top-2 retrieval with original-position joint attention. Use FP32 on one A100 MIG slice per training worker with TF32 disabled.
+
+## Fixed training matrix
+
+Run seeds `20261128` and `20261129`. Start both unconditional readers for each seed from the pretrained checkpoint. They train for 512 optimizer updates, with 64 frozen-backbone warmup updates and the existing warmup gold-block supervision. The pre-RoPE reader serves the 10% and 20% gated arms. The post-RoPE reader serves the 20% routing ablation. Each gate trains for 512 additional updates on its frozen reader, with a 16-update warmup, a 48-update hardening ramp, 5% training-only exploration, and the existing first-order read-utility objective. Each training phase sees 2,097,152 sequence tokens per arm and seed. Each update scores up to 128 ordinary next-token predictions and any passkey answer tokens.
+
+Use the verified Bibalex-derived training and development assets already staged on MOHESR. Development uses eight text cases and eight passkeys, with all next-token predictions scored. Fit threshold per layer and KV group on distinct calibration cases. Propagate calibration cases through the previously calibrated gated layers, so each cutoff is fitted on the hidden-state distribution supplied by retrieval. Refresh training thresholds every 32 updates on training examples. Save the final development-calibrated thresholds with the step-512 checkpoints.
+
+## Sealed confirmation
+
+Freeze all step-512 checkpoints and learned thresholds before confirmation exposure. Use 24 books from the PG-19 test split, excluding overlaps with the training, development and execution-pilot books by Gutenberg ID. Use a fixed seeded selection from eligible English books with at least four complete 4,096-token windows. Choose two disjoint windows for untouched text and two for distant passkeys from each book. Use 48 distinct passkeys from the reserved key pool, excluding the earlier pilot key. Preserve token hashes and the exact case manifest. The two training seeds share these paired cases. Conclusions about text perplexity apply to this book corpus.
+
+Score all next-token predictions in the 48 text cases. Score exact, full-vocabulary four-digit recall on 48 passkeys. For each seed report the pretrained pure SWA control, always-open pre- and post-RoPE readers, and learned, exactly rate-matched random, always-open and pure-window modes on each gated checkpoint. For the random control preserve openings per case, layer and KV group. Report eligibility denominators, measured candidate-score and raw KV-read counts, per-layer and token-type opening rates, and gold-block hit rates. Use the existing original-position evaluation path and host cold-bank reads.
+
+## Decision rule
+
+At each seed, a primary pre-RoPE arm passes the point-estimate criterion when the independently trained unconditional pre-RoPE reader reaches at least 25% exact recall and exceeds pure SWA, the learned gate stays at or below 25% eligible opens, recall is within five percentage points of unconditional, text NLL is within 0.02 nats per token of unconditional, and both recall and text NLL beat matched random. Report both budgets and the post-RoPE ablation regardless of outcome. Report paired 95% bootstrap intervals over source books with 10,000 resamples and a fixed seed. For a claim of confirmation, both training seeds must pass the point-estimate rule and the pooled paired intervals for recall and text NLL versus random must favor the learned gate. Development results are exploratory and are recorded separately.

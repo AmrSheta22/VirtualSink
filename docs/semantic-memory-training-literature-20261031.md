@@ -1,0 +1,37 @@
+# Training virtual sinks to preserve semantic facts
+
+Research review, 31 October 2026. This is a proposed follow-up; existing jobs are unchanged.
+
+## Closest primary research
+
+- ICAE (ICLR2024): LoRA-based encoder writes compact memory slots for an unchanged LLM decoder. Pretraining combines context reconstruction and continuation on the Pile; instruction adaptation uses240k context/prompt/response examples from PwC, generated from20k sampled passages with multiple prompts each. This demonstrates a trainable writer with a frozen reader, although reconstruction alone targets surface text rather than semantic facts. https://arxiv.org/html/2307.06945v3
+- 500xCompressor (ACL2025): LoRA encoder compresses text into layerwise KV states, consumed by a frozen original decoder. Regeneration pretraining on ArxivCorpus followed by QA training on ArxivQA. This is especially relevant to sink KV representations; extreme compression claims should not be assumed to transfer to our small model or three-slot budget. https://aclanthology.org/2025.acl-long.1219.pdf
+- Memory of Amortized Contexts / MAC (NeurIPS2024): a document encoder produces compact prefix-KV modulations; a question-conditioned aggregation network combines stored modulations. Answer negative log likelihood trains these networks through a frozen LM. Experiments use StreamingQA, SQuAD-Seq and ArchivalQA-Seq. Documents are written before test questions are known. This is the closest established training pattern for semantic-fact memory. https://arxiv.org/html/2403.04317v2
+- MemoryLLM (ICML2024): C4-based training interleaves differentiable recent-memory incorporation with detached multi-chunk continuation and delayed recall after unrelated document injections. It emphasizes gradients through writes for incorporation. It is useful for retention curricula but is not a frozen-backbone semantic-fact writer recipe. https://arxiv.org/html/2402.04624v1
+- Memorilla (preprint posted15 October2026): frozen document/query encoders and frozen Qwen3 decoder; only memory retrieval/projection module is trained with answer-token loss. Curriculum:1.98M Wikipedia paraphrase-reconstruction examples;1.34M mixed comprehension/QA/summarization examples; domain training. Documents are stored as frozen embeddings and soft tokens are query-dependent readouts, so this is not the same as our query-independent eviction-time writer. Recent evidence, not an established result for our architecture. https://arxiv.org/html/2610.21375v1
+- Larimar (ICML2024): associative memory with reconstruction, direct autoencoder reconstruction, KL regularization and LM preservation; encoder/memory/decoder trained together. Conceptually relevant to explicit memories, but less aligned with the requested memory-focused training. https://arxiv.org/html/2403.11901v2
+
+## Implications for this repository
+
+The current matrix experiment is a read-adaptation test. block_recall_uptraining.answer_loss executes prefill under no_grad and detaches state. Its long-answer loss reaches query-time read matrices/backbone but cannot teach the evicted-token writer what to store. The LM term supplies only local writer credit. Thus success or failure there does not settle supervised semantic writing.
+
+A matrix applied after averaging can rearrange retained dimensions; it cannot generally recover entity/relation bindings already destroyed by pooling. Proposed architecture: learned query-independent slots attend over a block's frozen token features before eviction, and emit keys/values. Slot count is a capacity hyperparameter; preserve the three-slot baseline and compare larger budgets rather than silently assuming three slots can retain arbitrary facts.
+
+First freeze the pretrained backbone weights and train only the writer plus a small memory bridge. Frozen weights must still permit autograd through the decoder to memory inputs: do not wrap decoding in no_grad, and do not detach writer-produced memory. The original support text and its physical cache must be unavailable when the decoder answers. Verify finite nonzero QA gradients on writer parameters and exact frozen-backbone identity.
+
+## Proposed data
+
+Each episode has source passages, supporting fact annotations, canonical fact statements, multiple paraphrased questions, answer aliases, distractor passages, and document/entity split IDs. Facts should span people/organizations/locations, relations, dates, quantities, negation, temporal updates and multi-fact binding. Include document-grounded QA such as SQuAD-style data, plus controlled synthetic or counterfactual entities to prevent answers from pretrained knowledge. Real-world model-editing datasets such as zsRE/CounterFact can supplement diagnostics; those are not substitutes for broad document comprehension.
+
+Writer input is the source passage only, never the question, gold answer, annotated support mask or canonical fact labels. Canonical statements and support masks are supervision. One stored memory must answer multiple questions about that passage, including held-out paraphrases. Split by source document and entity, and keep entity/token-length distributions comparable across splits.
+
+Illustration: source says that fictional researcher Mira Voss joined Aster Lab in2021 and later moved to Lydon. Targets include (Mira Voss, employer, Aster Lab), (Mira Voss, joining year,2021), and (Mira Voss, later city, Lydon). Questions paraphrase each relation. Swap employer/city/year between paired episodes, retain identical questions, and test that predictions change accordingly. Include two people per passage to catch binding loss.
+
+## Proposed staged training and evaluation
+
+1. Short memory-only episodes: compress source to learned slots, discard source/cache, decode canonical fact statements and answer multiple questions through the frozen backbone. This provides direct writer gradients without backpropagating through a16K distractor stream.
+2. Vary source paraphrases and questions independently; add hard negative facts. Start with answer CE plus canonical-fact reconstruction CE. Test an auxiliary question-to-support-memory contrastive loss separately; it is a proposal, not a necessary property of the cited approaches. Do not require arbitrary memory vectors to match one embedding without an ablation.
+3. Streaming retention: write many blocks, interleave unrelated facts, query earlier evidence. Train mixed block counts and delayed queries. Retain or recompute differentiable writer outputs for selected support blocks; blindly detaching every write repeats the present limitation. Evaluate generalization to4K/8K/16K gaps.
+4. Optional final joint uptraining after memory-only competence is demonstrated, with LM preservation and matched controls. Keeping the backbone frozen during the initial uptraining of the added module is compatible with adapting a pretrained model.
+
+Primary comparisons: full source in context as a reader-capability reference; memory-only answer; zero/shuffled/wrong-episode memory; original summary writer versus learned writer at matched slot budgets; matrix-reader-only baseline. Require evidence-sensitive answers on counterfactual swaps, unseen entities/paraphrases, increasing facts per block, longer gaps and updates. Report exact match/F1, answer NLL, support retrieval where applicable, fixed-budget state bytes, and general LM preservation separately. No scalar accuracy proves a vector contains an interpretable semantic triple.

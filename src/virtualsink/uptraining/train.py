@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--sink-match-step", type=int, default=0,
                         help="0: fixed group ratio; otherwise smoothly match sink/base rates at this step")
     parser.add_argument("--sink-count", type=int, choices=(1, 4), default=1)
+    parser.add_argument("--sink-kind", choices=("learned_zero", "frozen_kv", "frozen_zero"), default="learned_zero")
     parser.add_argument("--sink-value-init-scale", type=float, default=1e-9)
     parser.add_argument("--steps", type=int, default=15000)
     parser.add_argument("--seq-len", type=int, default=2048)
@@ -106,7 +107,21 @@ def main():
     parser.add_argument("--milestone-every", type=int, default=250)
     parser.add_argument("--max-hours", type=float, default=23.5)
     parser.add_argument("--window-size", type=int, default=0, help="0: full causal attention; positive: includes current token")
+    parser.add_argument("--diffusion-steps", type=int, default=1)
+    parser.add_argument("--diffusion-alpha", type=float, default=0.1)
+    parser.add_argument("--diffusion-mode", choices=("anchored_ppr", "uniform", "original_ppr"), default="anchored_ppr")
     args = parser.parse_args()
+    if args.sink_kind != "learned_zero" and (args.backend != "native" or args.window_size <= 4
+                                              or args.sink_count != 1 or args.variant != "query_sink"):
+        parser.error("frozen KV requires native query_sink, sink-count=1, and total window capacity >4")
+    from .value_diffusion import validate_diffusion
+    try:
+        validate_diffusion(args.diffusion_steps, args.diffusion_alpha, args.diffusion_mode)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if (args.diffusion_steps > 1 or args.diffusion_mode == "original_ppr") and (
+            args.backend != "native" or not args.window_size):
+        parser.error("diffusion requires --backend native and a positive --window-size")
     if any(not math.isfinite(v) or v <= 0 for v in (args.base_lr, args.sink_lr)):
         parser.error("learning rates must be finite and positive")
     if not math.isfinite(args.sink_value_init_scale) or args.sink_value_init_scale < 0:
@@ -154,10 +169,11 @@ def main():
     if args.backend == "native":
         if args.precision != "fp32":
             parser.error("native backend is validated for FP32 only")
-        from .native import load_native, set_window, configure_sinks
+        from .native import load_native, set_window, configure_sinks, set_diffusion
         model = load_native(manifest["model_path"], args.chunk_size)
         configure_sinks(model, args.sink_count, args.sink_value_init_scale)
         set_window(model, args.window_size or None)
+        set_diffusion(model, args.diffusion_steps, args.diffusion_alpha, args.diffusion_mode)
     else:
         from transformers import AutoModelForCausalLM
         model = AutoModelForCausalLM.from_pretrained(manifest["model"], revision=manifest["revision"],
@@ -178,6 +194,15 @@ def main():
     if len(datasets["train"]) < required:
         parser.error(f"need {required * args.seq_len:,} training tokens; refusing silent corpus repetition")
     model.to("cuda")
+    if args.sink_kind != "learned_zero":
+        from .frozen_window_sinks import capture_prefix
+        from .frozen_prefix import install_frozen_prefix, prefix_digest
+        disable_sinks(model)
+        prefix_ids = torch.tensor(datasets["train"].tokens[:4].astype("int64"), device="cuda")
+        pairs = capture_prefix(model, prefix_ids)
+        install_frozen_prefix(model, pairs, args.window_size, args.sink_kind == "frozen_zero")
+        config["frozen_prefix_token_ids"] = prefix_ids.tolist()
+        config["frozen_prefix_sha256"] = prefix_digest(model)
     groups = parameter_groups(model, args.mode, args.base_lr, args.sink_lr)
     if args.variant == "standard":
         disable_sinks(model)

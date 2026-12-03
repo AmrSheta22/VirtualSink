@@ -40,8 +40,65 @@ def check_pretrained(manifest):
         raise ValueError('unexpected pretrained backbone')
 
 
+def configure_memory_initialization(model, memory_bias):
+    """Change only content-role biases; preserve null parameters and RNG state."""
+    if memory_bias not in (-4., -2.):
+        raise ValueError('initialization comparison supports only -4 and -2')
+    with torch.no_grad():
+        for bank in model.memory:
+            bank.role_bias.fill_(memory_bias)
+
+
 @torch.no_grad()
-def evaluate(model, data, indices, condition, flags, output):
+def state_norms(model, state):
+    """Snapshot RMS by layer/head/role, with GQA physical norms expanded to heads."""
+    result = []
+    for bank, saved in zip(model.memory, state.layers):
+        heads = bank.pool_query.shape[0]
+        groups = heads // saved.key.shape[1]
+        row = {name: tensor.square().mean((0, 2, 3)).sqrt().repeat_interleave(groups).cpu().tolist()
+               for name, tensor in (('physical_key_rms', saved.key), ('physical_value_rms', saved.value))}
+        for name, tensor in (('memory_key_rms', saved.memory_key), ('memory_value_rms', saved.memory_value)):
+            row[name] = (tensor.reshape(tensor.shape[0], heads, -1, 3, tensor.shape[-1])
+                .square().mean((0, 2, 4)).sqrt().cpu().tolist()) if tensor.shape[2] else None
+        row['role_bias'] = bank.role_bias.detach().cpu().tolist()
+        row['null_bias'] = bank.null_bias.detach().cpu().tolist()
+        result.append(row)
+    return result
+
+
+@torch.no_grad()
+def initialization_probe(model, data, tokens=512):
+    """Fresh train-document trajectory, no updates, no RNG consumption."""
+    training = model.training
+    model.eval()
+    state, total, after = None, None, None
+    count, after_count = 0, 0
+    limit = min(tokens, data.length(0) - 1)
+    try:
+        for start in range(0, limit, 256):
+            inputs, _ = data.segment(0, start, min(256, limit - start))
+            result = model(inputs.cuda(), state, diagnostics=True)
+            state = result.state
+            mass = result.diagnostics
+            contribution = mass.sum((1, 3))
+            total = contribution if total is None else total + contribution
+            count += inputs.numel()
+            first = max(0, model.capacity + model.block_size - 1 - start)
+            contribution = mass[:, :, :, first:].sum((1, 3))
+            after = contribution if after is None else after + contribution
+            after_count += max(0, inputs.shape[1] - first) * inputs.shape[0]
+        return dict(tokens=count, post_publication_tokens=after_count,
+            role_order=['null', 'mean', 'importance', 'free'],
+            mean_role_mass_by_layer_head=(total / count).cpu().tolist(),
+            post_publication_role_mass_by_layer_head=(after / after_count).cpu().tolist() if after_count else None,
+            state_norms_by_layer=state_norms(model, state))
+    finally:
+        model.train(training)
+
+
+@torch.no_grad()
+def evaluate(model, data, indices, condition, flags, output, detailed=False):
     model.eval()
     totals = {}
     for document in indices:
@@ -64,6 +121,9 @@ def evaluate(model, data, indices, condition, flags, output):
                 tokens=losses.numel(), losses=losses.cpu().tolist(),
                 mean_role_mass=result.diagnostics.mean((0, 1, 2, 3)).cpu().tolist(),
                 slots=state.layers[0].memory_key.shape[2])
+            if detailed:
+                row['mean_role_mass_by_layer_head'] = result.diagnostics.mean((1, 3)).cpu().tolist()
+                row['state_norms_by_layer'] = state_norms(model, state)
             output.write(json.dumps(row) + '\n')
             output.flush()
         emit('article_scored', condition=condition, document=int(document), tokens=limit)
@@ -141,12 +201,16 @@ def gate(root, data_dir, manifest):
     emit('BLOCK_MEMORY_GPU_GATE_PASSED')
 
 
-def pilot(root, data_dir, manifest, arm, steps):
+def pilot(root, data_dir, manifest, arm, steps, memory_bias=None, detailed=False):
     if json.loads((root / 'gate.json').read_text())['status'] != 'passed':
         raise RuntimeError('GPU gate not passed')
     torch.manual_seed(1729)
     torch.cuda.manual_seed_all(1729)
     model = BlockMemoryLM(load_native(manifest['model_path']), capacity=128).cuda()
+    if memory_bias is not None:
+        if arm != 'block':
+            raise ValueError('initialization comparison requires the block arm')
+        configure_memory_initialization(model, memory_bias)
     groups = model.parameter_groups('memory', memory_lr=.01)
     if arm == 'null':
         for bank in model.memory:
@@ -159,6 +223,11 @@ def pilot(root, data_dir, manifest, arm, steps):
     flags = {} if arm == 'block' else dict(read_memory=False)
     run = root / arm
     run.mkdir(exist_ok=False)
+    if detailed:
+        initial = initialization_probe(model, train)
+        save_json(run / 'initial-profile.json', initial)
+        emit('initial_profile', memory_bias=memory_bias,
+             mean_role_mass=torch.tensor(initial['mean_role_mass_by_layer_head']).mean((0, 1)).tolist())
     cursor, state, tokens_seen = (0, 0), None, 0
     started = time.monotonic()
     with (run / 'train.jsonl').open('w') as output:
@@ -167,6 +236,7 @@ def pilot(root, data_dir, manifest, arm, steps):
             optimizer.zero_grad(set_to_none=True)
             tick = time.monotonic()
             objective, count = None, 0
+            mass_sum = None
             # 512-token connected graph across two segments; forward state survives
             # optimizer boundaries and resets at authoritative article boundaries.
             for _ in range(2):
@@ -174,7 +244,10 @@ def pilot(root, data_dir, manifest, arm, steps):
                 if document >= len(train):
                     raise RuntimeError('training corpus exhausted; do not repeat')
                 inputs, targets = train.segment(document, offset, 256)
-                result = model(inputs.cuda(), state, **flags)
+                result = model(inputs.cuda(), state, diagnostics=detailed, **flags)
+                if detailed:
+                    contribution = result.diagnostics.sum((1, 3))
+                    mass_sum = contribution if mass_sum is None else mass_sum + contribution
                 losses = token_losses(model, result.hidden, targets.cuda(), 8)
                 objective = losses.sum() if objective is None else objective + losses.sum()
                 count += losses.numel()
@@ -194,15 +267,21 @@ def pilot(root, data_dir, manifest, arm, steps):
             tokens_seen += count
             row = dict(step=step + 1, ce=loss.item(), tokens=tokens_seen, cursor=cursor,
                        gradient_norm=norm.item(), seconds=time.monotonic() - tick)
+            if detailed:
+                row['mean_role_mass'] = (mass_sum / count).mean((0, 1)).cpu().tolist()
+                row['mean_role_mass_by_layer_head'] = (mass_sum / count).cpu().tolist()
             output.write(json.dumps(row) + '\n'); output.flush()
-            emit('pilot_step', arm=arm, **row)
+            emit('pilot_step', arm=arm, **{k: v for k, v in row.items() if k != 'mean_role_mass_by_layer_head'})
             if (step + 1) % 16 == 0 or step + 1 == steps:
                 temporary = run / 'checkpoint.tmp'
                 torch.save(dict(memory=model.memory.state_dict(), architecture=model.get_extra_state(),
                     optimizer=optimizer.state_dict(), step=step + 1, cursor=cursor, state=state,
-                    input_tokens=tokens_seen, seed=1729, source=manifest), temporary)
+                    input_tokens=tokens_seen, seed=1729, source=manifest,
+                    initial_memory_bias=memory_bias), temporary)
                 temporary.replace(run / 'last.pt')
             del result, losses, loss, objective
+    if detailed:
+        save_json(run / 'final-profile.json', initialization_probe(model, train))
     reports = {}
     with (run / 'scores.jsonl').open('w') as output:
         for split in ('validation', 'test'):
@@ -220,11 +299,12 @@ def pilot(root, data_dir, manifest, arm, steps):
                         free_only=dict(role_mask=(False, False, True)))
             for condition, settings in conditions.items():
                 name = split + '/' + condition
-                reports[name] = evaluate(model, data, indices, name, settings, output)
+                reports[name] = evaluate(model, data, indices, name, settings, output, detailed=detailed)
                 emit('condition_complete', arm=arm, condition=name, scores=reports[name])
     save_json(run / 'result.json', dict(status='completed', arm=arm, steps=steps,
         tokens=tokens_seen, cursor=cursor, reports=reports, seconds=time.monotonic() - started,
         model=manifest['model'], revision=manifest['revision'], seed=1729,
+        initial_memory_bias=memory_bias, detailed_diagnostics=detailed,
         limitations=['one seed, small frozen-backbone pilot', '512-token TBPTT credit horizon',
                      'growing summary bank; controls match physical cache, not total state',
                      'two longest test articles; fixed final checkpoint, no test-based selection']))

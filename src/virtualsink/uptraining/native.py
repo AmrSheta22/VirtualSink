@@ -45,11 +45,20 @@ class Attention(nn.Module):
         nn.init.normal_(self.sink_w, std=1e-4)
         self.sink_disabled = False
         self.window_size = None
+        self.diffusion_steps = 1
+        self.diffusion_alpha = 0.1
+        self.diffusion_mode = "anchored_ppr"
+        self.diffusion_mix = 1.0
 
     def forward(self, x):
         batch, length, _ = x.shape
         q, k, v = [p(x).view(batch, length, -1, self.head_dim).transpose(1, 2)
                    for p in (self.q_proj, self.k_proj, self.v_proj)]
+        sink_logits = None
+        sink_values = virtual_values(self)
+        if hasattr(self, "frozen_sink_keys") and not self.sink_disabled:
+            from .frozen_prefix import frozen_scores
+            sink_logits, sink_values = frozen_scores(self, q)
         inv = 1 / self.rope_theta ** (torch.arange(0, self.head_dim, 2, device=x.device).float() / self.head_dim)
         phase = torch.arange(length, device=x.device).float()[:, None] * inv[None, :]
         phase = torch.cat((phase, phase), -1)[None, None]
@@ -63,9 +72,18 @@ class Attention(nn.Module):
         w, b = self.sink_w, self.sink_b
         if self.sink_disabled:
             w, b = torch.zeros_like(w), torch.full_like(b, -1e6)
-        out, gates = sink_attention(q, k, v, w, b, self.chunk_size,
+        routing = getattr(self, "query_rerank", None)
+        if routing is not None and (routing.get("normalization") == "joint" or routing["eta"] > 0):
+            from .query_rerank import rerank_attention
+            if sink_logits is None:
+                raise ValueError("query reranking requires frozen KV")
+            out, gates = rerank_attention(q, k, v, sink_logits, sink_values,
+                                         self.window_size, self.chunk_size, **routing)
+        else:
+            out, gates = sink_attention(q, k, v, w, b, self.chunk_size,
                                     "reentrant" if self.training and self.window_size is None else False, self.window_size,
-                                    virtual_values(self))
+                                    sink_values, self.diffusion_steps,
+                                    self.diffusion_alpha, self.diffusion_mode, sink_logits, self.diffusion_mix)
         return self.o_proj(out.transpose(1, 2).reshape(batch, length, -1)), gates
 
 
@@ -161,6 +179,37 @@ def set_window(model, window_size=None):
         raise ValueError("window_size must be positive or None")
     for layer in model.model.layers:
         layer.self_attn.window_size = window_size
+
+
+def set_diffusion(model, steps=1, alpha=0.1, mode="anchored_ppr", mix=1.0):
+    """Configure parameter-free propagation after set_window, before training.
+
+    One anchored/uniform hop keeps the original numerical backend unchanged.
+    Configuration belongs in experiment metadata, not the tensor state dict.
+    """
+    from .value_diffusion import validate_diffusion, validate_mix
+    validate_diffusion(steps, alpha, mode)
+    validate_mix(mix)
+    if mode == "original_ppr" and mix != 1:
+        raise ValueError("mixing is supported for anchored_ppr and uniform only")
+    if (steps > 1 or mode == "original_ppr") and any(
+            layer.self_attn.window_size is None for layer in model.model.layers):
+        raise ValueError("set a finite sliding window before enabling diffusion")
+    for layer in model.model.layers:
+        layer.self_attn.diffusion_steps = steps
+        layer.self_attn.diffusion_alpha = float(alpha)
+        layer.self_attn.diffusion_mode = mode
+        layer.self_attn.diffusion_mix = float(mix)
+
+
+def set_diffusion_mix(model, mix):
+    """Change the fixed schedule value between complete forward/backward steps."""
+    from .value_diffusion import validate_mix
+    validate_mix(mix)
+    if mix != 1 and any(l.self_attn.diffusion_mode == "original_ppr" for l in model.model.layers):
+        raise ValueError("mixing is supported for anchored_ppr and uniform only")
+    for layer in model.model.layers:
+        layer.self_attn.diffusion_mix = float(mix)
 
 
 def virtual_values(attn):

@@ -11,12 +11,19 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 
-def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=None, sink_values=None):
+def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=None, sink_values=None,
+                   diffusion_steps=1, diffusion_alpha=0.1, diffusion_mode="anchored_ppr", sink_logits=None,
+                   diffusion_mix=1.0):
     """Exact zero-value sink softmax, with query-chunk activation recomputation.
 
     GQA keys/values must already be repeated. FP32 normalization under AMP.
     Chunking reduces live score storage, not quadratic arithmetic.
     """
+    from .value_diffusion import validate_diffusion, validate_mix, diffuse_attention
+    validate_diffusion(diffusion_steps, diffusion_alpha, diffusion_mode)
+    validate_mix(diffusion_mix)
+    if diffusion_mode == "original_ppr" and diffusion_mix != 1:
+        raise ValueError("mixing is supported for anchored_ppr and uniform only")
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     if window_size is not None and (isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 1):
@@ -25,6 +32,15 @@ def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=No
     if k.shape != v.shape or q.shape != k.shape or length == 0:
         raise ValueError("expected matching nonempty (B,H,T,D) Q/K/V")
 
+    if sink_logits is not None:
+        if (sink_values is None or sink_values.ndim != 3 or sink_logits.ndim != 4
+                or sink_logits.shape[:3] != q.shape[:3]
+                or sink_logits.shape[-1] != sink_values.shape[1]
+                or sink_values.shape[0] != q.shape[1] or sink_values.shape[-1] != q.shape[-1]):
+            raise ValueError("invalid frozen sink logits/value shapes")
+        # These placeholders are not parameters; frozen-key scores override them.
+        w = v.new_zeros(sink_values.shape)
+        b = v.new_zeros(sink_values.shape[:2])
     if w.ndim == 2:
         w, b = w[:, None, :], b[:, None]
     if sink_values is None:
@@ -32,7 +48,11 @@ def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=No
     if w.shape != sink_values.shape or b.shape != w.shape[:2] or w.shape[0] != q.shape[1] or w.shape[-1] != q.shape[-1]:
         raise ValueError("invalid sink score/value shapes")
 
-    def attend(qc, key, value, weight, bias, virtual_values, positions, key_positions):
+    if diffusion_mix > 0 and (diffusion_steps > 1 or diffusion_mode == "original_ppr"):
+        return diffuse_attention(q, k, v, w, b, sink_values, window_size,
+                                 chunk_size, diffusion_steps, diffusion_alpha, diffusion_mode, sink_logits, diffusion_mix)
+
+    def attend(qc, key, value, weight, bias, virtual_values, positions, key_positions, frozen_logits):
         with torch.autocast(q.device.type, enabled=False):
             dtype = torch.float64 if qc.dtype == torch.float64 else torch.float32
             qc, key = qc.to(dtype), key.to(dtype)
@@ -41,7 +61,8 @@ def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=No
             if window_size is not None:
                 mask = mask | (key_positions[None, :] < positions[:, None] - window_size + 1)
             scores = scores.masked_fill(mask, -torch.inf)
-            sink = qc @ weight.to(dtype).transpose(-1, -2) + bias.to(dtype)[None, :, None, :]
+            sink = (qc @ weight.to(dtype).transpose(-1, -2) + bias.to(dtype)[None, :, None, :]
+                    if frozen_logits is None else frozen_logits.to(dtype))
             lse = torch.logsumexp(scores, -1)
             gate = torch.sigmoid(lse - torch.logsumexp(sink, -1))
             weights = torch.softmax(torch.cat((scores, sink), -1), -1)
@@ -56,7 +77,8 @@ def sink_attention(q, k, v, w, b, chunk_size=128, recompute=True, window_size=No
         left = max(0, start - window_size + 1) if window_size is not None else 0
         right = end if window_size is not None else length
         args = (q[:, :, start:end], k[:, :, left:right], v[:, :, left:right], w, b, sink_values,
-                torch.arange(start, end, device=q.device), torch.arange(left, right, device=q.device))
+                torch.arange(start, end, device=q.device), torch.arange(left, right, device=q.device),
+                None if sink_logits is None else sink_logits[:, :, start:end])
         out, gate = (checkpoint(attend, *args, use_reentrant=(recompute == "reentrant"))
                      if recompute and torch.is_grad_enabled() else attend(*args))
         outputs.append(out)
@@ -135,13 +157,15 @@ def parameter_groups(model, mode="attention", base_lr=2e-5, sink_lr=1e-4):
     if mode not in ("attention", "full"):
         raise ValueError("mode must be attention or full")
     base, sinks = [], []
+    frozen_prefixes = {name for name, module in model.named_modules() if hasattr(module, "frozen_sink_keys")}
     for name, param in model.named_parameters():
         sink = name.endswith((".sink_w", ".sink_b", ".sink_v"))
+        frozen_sink = sink and name.rsplit(".", 1)[0] in frozen_prefixes
         projection = any(f".self_attn.{p}." in name for p in ("q_proj", "k_proj", "v_proj", "o_proj"))
-        param.requires_grad_(sink or mode == "full" or projection)
+        param.requires_grad_(not frozen_sink and (sink or mode == "full" or projection))
         if param.requires_grad:
             (sinks if sink else base).append(param)
-    if not sinks:
+    if not sinks and not frozen_prefixes:
         raise ValueError("adapt model before configuring training")
     return [{"params": base, "lr": base_lr, "weight_decay": 0.01},
             {"params": sinks, "lr": sink_lr, "weight_decay": 0.0}]

@@ -1,0 +1,11 @@
+# Resource placement correction — 10 November 2026
+
+The user clarified that each two-GPU Bibalex node should carry two independent one-GPU runs. This operational override supersedes the original single-node/single-GPU scheduling restriction only. Frozen design.json, prepared.json, scientific sources, initialization, data, objective, endpoints, qualification gates and development/confirmation separation remain unchanged.
+
+Seven unfinished training runs now advance concurrently: comp003 carries original job263485 and273464; comp006 carries cases4/5 in job273472; comp010 carries cases2/3 in job273473; comp009 carries case6/job273465 on the spare GPU beside an existing unrelated job. Case0 remains complete. Paired tasks see one CUDA device each, with distinct driver GPU UUIDs. No training-to-training dependencies remain. Evaluation still waits for checkpoint outcomes, and confirmation waits for the frozen development review.
+
+The first paired launcher omitted a per-step memory request, so its first task reserved all allocation memory and blocked the second task. The new frozen allocation-v3 launcher requests24GiB per step. A separate comp007 attempt stalled before model execution and was canceled; at the verified observation Slurm still showed it completing cleanup. It is excluded from the repaired allocations. These failed attempts remain archived. The partially started books case4 had16 unsaved updates; reconciliation archived those records and replayed them from step0 with the same seed/order. The original long-running job and healthy single-GPU workers were preserved.
+
+Development/test use paired two-GPU allocations and separate document workers. Locked accounting charges reserved GPUs times whole allocation walltime, including temporarily idle slots. Original GPU-hour ceilings remain unchanged; repaired training allocation limits conservatively deduct ten minutes for prior failed allocations. No recurring monitor or scheduler was created.
+
+Verified progress: case1 step46; case2 step15; case3 step17; case4 step19; case5 step18; case6 step44; original case7 step3324/4096. All canonical metric row counts equal their last update step. Case0 remains1024/1024. See allocation-v3/progress-verified.json, latest-live.json and packing-verification.json for raw observations and GPU proofs.

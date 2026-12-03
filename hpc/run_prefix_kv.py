@@ -94,15 +94,24 @@ def prepare(root):
     model_path=Path(json.loads((ASSETS/'manifest.json').read_text())['models']['pythia410']['path'])
     identity={'model':str(model_path),'anchor_token_ids':prefix.tolist(),'anchor_source':'first four PG19 training tokens; no test-derived initialization',
               'initial_sha256':sha(root/'initial.pt'),'assets':{str(p):sha(p) for p in [model_path/'model.safetensors',model_path/'config.json',ASSETS/'data/pythia28-test.npz',ASSETS/'data/pythia410-train.bin',ASSETS/'data/pythia410-validation.bin']},
-              'slots':4,'cache_saved':1024,'cache_transient':1025,'parameters':sum(k.numel()+v.numel() for k,v in pairs),'precision':'float32','backbone':'frozen untouched pretrained Pythia410M'}
+              'capture_method':'sequential NeoXDecoder raw KV; physical control execution path','slots':4,'cache_saved':1024,'cache_transient':1025,'parameters':sum(k.numel()+v.numel() for k,v in pairs),'precision':'float32','backbone':'frozen untouched pretrained Pythia410M'}
     write(root/'identity.json',identity)
-    # Fixed real prompt and captured virtual slots must give the same logits.
+    # Compare the actual sequential control paths, including cache eviction.
+    # The independent HF and mixed-operation parallel gates remain separate.
+    fixed=NeoXDecoder(model,CAPACITY,4,True)
+    for token in prefix:fixed.step(token)
+    install(model,pairs);virtual=PrefixKVDecoder(model)
+    fixed_error=0.;fixed_ce_error=0.
+    probe=torch.tensor(train[4:4+1154].copy(),device='cuda')
     with torch.no_grad():
-        tokens=torch.tensor(train[4:68].copy(),device='cuda')
-        expected=model(torch.cat((prefix,tokens))[None],use_cache=False).logits[0,4:]
-        install(model,pairs);actual=model(tokens[None],use_cache=False).logits[0]
-        torch.testing.assert_close(actual,expected,atol=.003,rtol=.0001)
-        fixed_error=(actual-expected).abs().max().item()
+        for i,token in enumerate(probe[:-1]):
+            expected=fixed.step(token);actual=virtual.step(token)
+            fixed_error=max(fixed_error,(actual-expected).abs().max().item())
+            target=probe[i+1:i+2]
+            fixed_ce_error=max(fixed_ce_error,abs(torch.nn.functional.cross_entropy(actual[None],target).item()-torch.nn.functional.cross_entropy(expected[None],target).item()))
+            torch.testing.assert_close(actual,expected,atol=.003,rtol=.0001)
+    del fixed,virtual
+    tokens=torch.tensor(train[4:68].copy(),device='cuda')
     # Exercise the actual checkpointed gradient path on tiny real batches.
     model.train();model.gradient_checkpointing_enable();model.enable_input_require_grads()
     loss=language_loss(model,tokens[None]);loss.backward()
@@ -115,7 +124,7 @@ def prepare(root):
     assert all(not torch.equal(before[n],p) for n,p in model.named_parameters() if p.requires_grad)
     del model,optimizer,before;torch.cuda.empty_cache()
     result=oracle_parity(root)
-    result.update(fixed_prompt_max_logit_error=fixed_error,gradient_norms=grads)
+    result.update(fixed_prompt_max_logit_error=fixed_error,fixed_prompt_max_target_ce_error=fixed_ce_error,fixed_prompt_tokens=1153,gradient_norms=grads)
     write(root/'validation.json',result);print('VALIDATION_PASSED',result['oracle_max_logit_error'],flush=True)
 
 
@@ -197,23 +206,70 @@ def evaluate(root,index):
 
 def report(root):
     result={'rows':{},'missing':[],'scope':'One-seed trained persistent four-KV prefix, frozen pretrained410M backbone;400k previously inspected PG19 predictions. All policies cache-relative,1024 total saved slots including virtual slots. Test-independent training-prefix initialization.'}
+    reused=json.loads((root/'reused-results.json').read_text()) if (root/'reused-results.json').exists() else {}
+    boundaries=None
     for policy in POLICIES:
         folder=root/'results'/policy
         if not (folder/'complete.json').exists():result['missing'].append(policy);continue
         c=json.loads((folder/'complete.json').read_text());v=np.load(folder/'losses.npy');assert v.shape==(BUDGET,) and np.isfinite(v).all();assert abs(v.mean()-c['ce'])<1e-8
-        row={'elapsed_seconds':c['elapsed_seconds']}
+        assert abs(v[1024:].mean()-c['post_eviction_ce'])<1e-8
+        if boundaries is None:boundaries=c['boundaries']
+        else:assert boundaries==c['boundaries'], 'Mismatched prediction/book boundaries'
+        policy_identity=json.loads((folder/'identity.json').read_text())
+        if policy in reused:
+            for filename,expected in reused[policy]['sha256'].items():
+                assert sha(folder/filename)==expected, (policy,filename)
+            assert policy_identity['identity_sha256']==reused[policy]['original_identity_sha256']
+            original_identity=Path(reused[policy]['original_identity_path'])
+            assert sha(original_identity)==reused[policy]['original_identity_sha256']
+            original=json.loads(original_identity.read_text());current=json.loads((root/'identity.json').read_text())
+            for key in ['assets','anchor_token_ids','slots','cache_saved','cache_transient','precision']:
+                assert original[key]==current[key], ('Reused baseline identity mismatch',key)
+        else:assert policy_identity['identity_sha256']==sha(root/'identity.json')
+        if policy in ['trained','zero_value']:
+            assert policy_identity['final_sha256']==sha(root/'final.pt')
+        row={'elapsed_seconds':c['elapsed_seconds'],'reused_from':reused.get(policy,{}).get('source')}
+        if c.get('mean_virtual_attention_by_head_slot') is not None:
+            mass=np.asarray(c['mean_virtual_attention_by_head_slot'])
+            row['mean_virtual_attention']=float(mass.sum(-1).mean())
         for label,s in [('post_eviction',v[1024:]),('beyond10windows',v[10240:]),('last64k',v[-65536:])]:
             ce=float(s.mean());row[label]={'ce':ce,'ppl':math.exp(ce)}
         result['rows'][policy]=row
     if not result['missing']:
         fixed=np.load(root/'results/fixed/losses.npy');virtual=np.load(root/'results/frozen/losses.npy')
         result['fixed_vs_frozen_max_token_ce_error']=float(np.max(np.abs(fixed-virtual)))
-        assert result['fixed_vs_frozen_max_token_ce_error']<.003
+        if result['fixed_vs_frozen_max_token_ce_error']>=.003:
+            result['failure']='fixed_vs_frozen equivalence gate exceeded .003 CE'
+            write(root/'FAILED_VALIDATION.json',result)
+            raise AssertionError(result['failure'])
         get=lambda k:result['rows'][k]['post_eviction']['ce']
         result['contrasts']={k+'_minus_natural_ce':get(k)-get('natural') for k in ['frozen','trained','zero_value']}
         result['contrasts']['training_gain_ce']=get('frozen')-get('trained')
         result['contrasts']['value_content_gain_ce']=get('zero_value')-get('trained')
+    if (root/'control-repair.json').exists():
+        result['control_repair']=json.loads((root/'control-repair.json').read_text())
+        original=Path(result['control_repair']['original_root'])
+        assert sha(original/'results/frozen/losses.npy')==result['control_repair']['original_matched_frozen_sha256']
+        original_frozen=np.load(original/'results/frozen/losses.npy')
+        assert original_frozen.shape==(BUDGET,) and np.isfinite(original_frozen).all()
+        old_ce=float(original_frozen[1024:].mean())
+        result['original_matched_frozen']={'post_eviction_ce':old_ce,'post_eviction_ppl':math.exp(old_ce),'source':str(original/'results/frozen')}
+        if not result['missing']:
+            # The original frozen prefix is the causal training baseline.
+            result['contrasts']['original_matched_training_gain_ce']=old_ce-get('trained')
+            result['contrasts']['trained_gain_vs_corrected_control_ce']=result['contrasts'].pop('training_gain_ce')
     write(root/('INCOMPLETE.json' if result['missing'] else 'complete.json'),result)
+    if not result['missing']:
+        lines=['# Streaming results','',result['scope'],'',
+            '| Policy | Post-eviction CE | PPL | Beyond10 windows PPL | Last64k PPL |',
+            '|---|---:|---:|---:|---:|']
+        for name,row in result['rows'].items():
+            lines.append('| {} | {:.9f} | {:.6f} | {:.6f} | {:.6f} |'.format(name,row['post_eviction']['ce'],row['post_eviction']['ppl'],row['beyond10windows']['ppl'],row['last64k']['ppl']))
+        lines+=['','Fixed versus corrected frozen maximum per-token CE error: '+str(result['fixed_vs_frozen_max_token_ce_error'])+'. Threshold remains <0.003.']
+        if 'control_repair' in result:
+            lines+=['','Only the corrected frozen control is newly evaluated. The trained checkpoint and its zero-value ablation are original validated results; no corrected-initialization retraining succeeded. Original matched frozen PPL: '+str(result['original_matched_frozen']['post_eviction_ppl'])+'. Compare training effects against that original matched baseline; corrected control tests physical/virtual equivalence.']
+        lines+=['','One seed and a reused400k PG19 stream do not establish statistical significance or new-corpus generalization.']
+        (root/'REPORT.md').write_text('\n'.join(lines)+'\n')
     if result['missing']:raise SystemExit(2)
 
 

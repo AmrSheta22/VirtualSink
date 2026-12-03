@@ -50,3 +50,23 @@ def test_virtual_value_content_changes_output_and_future_queries_are_masked():
     with torch.no_grad():a.virtual_values.zero_()
     zero,_=attend(a,q,k,v,indices,indices)
     assert not torch.allclose(out,zero)
+
+
+def test_sequential_capture_matches_physical_prefix_through_eviction():
+    from transformers import GPTNeoXConfig,GPTNeoXForCausalLM
+    from virtualsink.uptraining.prefix_kv import capture,install,PrefixKVDecoder
+    from virtualsink.uptraining.neox_streaming import NeoXDecoder
+    torch.manual_seed(29)
+    config=GPTNeoXConfig(vocab_size=64,hidden_size=32,num_hidden_layers=2,
+        num_attention_heads=2,intermediate_size=64,max_position_embeddings=64,
+        rotary_pct=.5,attention_dropout=0.,hidden_dropout=0.)
+    model=GPTNeoXForCausalLM(config).eval()
+    prefix=torch.tensor([3,7,9,2]);pairs=capture(model,prefix)
+    physical=NeoXDecoder(model,capacity=8,prefix=4,rebase=True)
+    for token in prefix:physical.step(token)
+    for (key,value),(cached_key,cached_value) in zip(pairs,physical.cache):
+        assert torch.equal(key,cached_key[0]) and torch.equal(value,cached_value[0])
+    install(model,pairs,capacity=8);virtual=PrefixKVDecoder(model,capacity=8)
+    for token in torch.tensor([1,4,6,8,12,16,17,23,31,42,13,11]):
+        # Tiny-model CPU kernels need not be bitwise equal; compare tightly.
+        torch.testing.assert_close(virtual.step(token),physical.step(token),atol=1e-6,rtol=1e-5)

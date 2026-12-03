@@ -1,0 +1,17 @@
+# Pythia-1.4B evaluation recovery — 13 November 2026
+
+The original r2-storage scientific release and all checkpoints/results are preserved. All eight optimization loops finished. Seven checkpoints passed the blocking cached HF oracle. The 4.2M mixture seed1729 failed that oracle; its final checkpoint SHA is `34436fd690dba130debbde22ec2fa3603ef24f9f5aa561186e7e50a93d68e711`. Its original failed attempt and independent repeatability diagnostic remain evidence of failure, not qualification.
+
+The old evaluation worker unconditionally tried to read this endpoint's nonexistent passing `summary.json`, causing all document workers to stop before later qualified policies. This is an execution-control bug separate from the scientific numerical finding.
+
+New root: `/cluster/users/alex116u1/data/pythia14-kv-diversity-volume-20261113-r3-qualification`. The new evaluation-only adapter imports the original frozen scientific sources. It never trains, qualifies, changes thresholds, fabricates a summary, or changes the model/data/initializer/cache/positions/objective/endpoints. No recipe selection occurs from development outcomes. The pinned failed endpoint remains visible and ineligible; full-factorial and paired contrasts requiring its seed are non-estimable. Seven qualified endpoints plus natural/frozen controls continue: 108 development and324 confirmation cells. The excluded endpoint accounts for12+36 unmeasured cells, explicitly recorded as scientific qualification exclusions rather than completed measurements.
+
+Preparation revalidates all seven summary/oracle/checkpoint hashes and independently checks historical completed losses/identity/hash/arithmetic before linking them into the new root. Invalid or partial old folders remain untouched; missing/invalid eligible cells get fresh folders. No original evidence is overwritten.
+
+Four regression checks reproduce the original missing-summary crash, require explicit checkpoint-pinned failure evidence for exclusion, reject unexplained missing files, and require passing oracle plus matching checkpoint hash for admission. Local checks pass; the CPU preparation job repeats them in the exact pinned dependency environment before GPU evaluation.
+
+Resource policy: one two-GPU node at a time, two independent Slurm GPU steps, no node pin. Existing60/180GPUh development/confirmation caps remain unchanged. Prior allocated GPU-seconds are reconciled against Slurm and carried into the new locked ledger, including idle reserved GPUs and failed attempts. No recurring scheduler is created. No PPR job or evidence is modified.
+
+Jobs: preparation274310, development274311 (six document pairs, concurrency1), review274312, confirmation274313 (18document pairs, concurrency1), report274314. Actual startup and scoring must be verified from logs; submission alone is insufficient.
+
+Verified at09:41Cairo: preparation274310 completed successfully; four regression tests passed in the pinned environment, all48historical cells reused with zero invalid cells, seven checkpoint qualifications verified. Development task274311_0 (actual274315) is running oncomp002. Both steps see one GPU and have distinct physical GPUUUIDs, Torch1.12.1+cu113. Both scored512/16384 predictions on new mixture4.2Mseed1730 cells, with empty stderr. The failed seed1729 was passed over without reading or fabricating a passing summary. Remaining document pairs and downstream review/confirmation/report are queued. This establishes actual resumed evaluation, not merely a successful submission.
